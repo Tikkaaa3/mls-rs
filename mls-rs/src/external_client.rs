@@ -162,6 +162,24 @@ where
         Ok(key_package)
     }
 
+    /// Validates an already-decoded KeyPackage without observing or creating a group.
+    #[cfg_attr(not(mls_build_async), maybe_async::must_be_sync)]
+    pub async fn validate_decoded_key_package(
+        &self,
+        key_package: &KeyPackage,
+        timestamp: Option<MlsTime>,
+    ) -> Result<(), MlsError> {
+        let cs = self
+            .config
+            .crypto_provider()
+            .cipher_suite_provider(key_package.cipher_suite)
+            .ok_or(MlsError::UnsupportedCipherSuite(key_package.cipher_suite))?;
+
+        let id = self.config.identity_provider();
+
+        validate_key_package(key_package, key_package.version, &cs, &id, timestamp).await
+    }
+
     /// The [IdentityProvider](crate::IdentityProvider) that this client was configured to use.
     pub fn identity_provider(&self) -> <C as ExternalClientConfig>::IdentityProvider {
         self.config.identity_provider()
@@ -171,9 +189,15 @@ where
 #[cfg(test)]
 pub(crate) mod tests_utils {
     use crate::{
-        client::test_utils::{TEST_CIPHER_SUITE, TEST_PROTOCOL_VERSION},
-        key_package::test_utils::test_key_package_message,
+        client::{
+            test_utils::{TEST_CIPHER_SUITE, TEST_PROTOCOL_VERSION},
+            MlsError,
+        },
+        key_package::test_utils::{test_key_package, test_key_package_message},
     };
+
+    use mls_rs_codec::{MlsDecode, MlsEncode};
+    use mls_rs_core::protocol_version::ProtocolVersion;
 
     pub use super::builder::test_utils::*;
 
@@ -184,5 +208,47 @@ pub(crate) mod tests_utils {
         let validated_kp = server.validate_key_package(kp.clone(), None).await.unwrap();
 
         assert_eq!(kp.into_key_package().unwrap(), validated_kp);
+    }
+
+    #[maybe_async::test(not(mls_build_async), async(mls_build_async, crate::futures_test))]
+    async fn external_client_can_validate_decoded_key_package() {
+        let key_package = test_key_package(TEST_PROTOCOL_VERSION, TEST_CIPHER_SUITE, "john").await;
+        let server = TestExternalClientBuilder::new_for_test().build();
+
+        server
+            .validate_decoded_key_package(&key_package, None)
+            .await
+            .unwrap();
+    }
+
+    #[maybe_async::test(not(mls_build_async), async(mls_build_async, crate::futures_test))]
+    async fn external_client_rejects_signature_corrupted_decoded_key_package() {
+        let key_package =
+            test_key_package_message(TEST_PROTOCOL_VERSION, TEST_CIPHER_SUITE, "john").await;
+        let mut encoded = key_package.mls_encode_to_vec().unwrap();
+        *encoded.last_mut().unwrap() ^= 1;
+        let key_package = crate::MlsMessage::mls_decode(&mut encoded.as_slice())
+            .unwrap()
+            .into_key_package()
+            .unwrap();
+        let server = TestExternalClientBuilder::new_for_test().build();
+
+        assert!(server
+            .validate_decoded_key_package(&key_package, None)
+            .await
+            .is_err());
+    }
+
+    #[maybe_async::test(not(mls_build_async), async(mls_build_async, crate::futures_test))]
+    async fn external_client_rejects_outer_version_mismatch() {
+        let mut key_package =
+            test_key_package_message(TEST_PROTOCOL_VERSION, TEST_CIPHER_SUITE, "john").await;
+        key_package.version = ProtocolVersion::new(TEST_PROTOCOL_VERSION.raw_value() + 1);
+        let server = TestExternalClientBuilder::new_for_test().build();
+
+        assert!(matches!(
+            server.validate_key_package(key_package, None).await,
+            Err(MlsError::ProtocolVersionMismatch)
+        ));
     }
 }
